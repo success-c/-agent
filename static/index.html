@@ -4,10 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>数据分析 Agent</title>
-
-    <!-- highlight.js 暗色主题（本地） -->
     <link rel="stylesheet" href="/static/libs/atom-one-dark.min.css">
-    <!-- 自定义样式 -->
     <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
@@ -30,13 +27,13 @@
                 >
                     <div class="session-title">{{ session.title || '新对话' }}</div>
                     <div class="session-meta">{{ session.messageCount || 0 }} 条消息</div>
-                    <button class="session-delete" @click.stop="deleteSession(session.id)" title="删除对话">×</button>
+                    <button class="session-delete" @click.stop="deleteSession(session.id)" title="删除对话">&times;</button>
                 </div>
             </div>
             <div class="sidebar-footer">
                 <div class="agent-status">
                     <span class="status-dot" :class="{ online: !isSending }"></span>
-                    <span>{{ isSending ? '处理中...' : '就绪' }}</span>
+                    <span>{{ isSending ? statusText : '就绪' }}</span>
                 </div>
             </div>
         </div>
@@ -46,13 +43,13 @@
             <div class="message-list" ref="messageList">
                 <!-- 空状态 -->
                 <div class="empty-state" v-if="currentMessages.length === 0 && !isSending">
-                    <div class="empty-icon">🤖</div>
+                    <div class="empty-icon">&#x1F916;</div>
                     <h3>数据分析助手</h3>
                     <p>我可以帮你搜索信息、执行代码、查询数据库</p>
                     <div class="quick-actions">
-                        <button class="quick-btn" @click="sendQuick('搜索最近的科技新闻')">🔍 搜索新闻</button>
-                        <button class="quick-btn" @click="sendQuick('用Python计算斐波那契数列前20项')">🐍 执行代码</button>
-                        <button class="quick-btn" @click="sendQuick('查询数据库中的表结构')">📊 查询数据库</button>
+                        <button class="quick-btn" @click="sendQuick('搜索最近的科技新闻')">&#x1F50D; 搜索新闻</button>
+                        <button class="quick-btn" @click="sendQuick('用Python计算斐波那契数列前20项')">&#x1F40D; 执行代码</button>
+                        <button class="quick-btn" @click="sendQuick('查询数据库中的表结构')">&#x1F4CA; 查询数据库</button>
                     </div>
                 </div>
 
@@ -69,48 +66,61 @@
                     </div>
 
                     <!-- 助手消息 -->
-                    <div class="message-bubble assistant-bubble" v-if="msg.role === 'assistant'">
-                        <!-- 工具调用步骤（思考过程） -->
-                        <div class="tool-steps" v-if="msg.tool_calls && msg.tool_calls.length > 0">
-                            <div class="tool-steps-label">思考过程</div>
-                            <div
-                                class="tool-step"
-                                v-for="(tc, idx) in msg.tool_calls"
-                                :key="idx"
-                            >
-                                <div class="tool-step-header" @click="toggleToolStep(msg.id, idx)">
-                                    <span class="tool-status-icon" :class="tc.status">
-                                        <template v-if="tc.status === 'running'">⏳</template>
-                                        <template v-if="tc.status === 'done'">✅</template>
-                                        <template v-if="tc.status === 'error'">❌</template>
-                                    </span>
-                                    <span class="tool-name">{{ tc.name }}</span>
-                                    <span class="tool-expand-icon">{{ isToolExpanded(msg.id, idx) ? '▼' : '▶' }}</span>
-                                </div>
-                                <div class="tool-step-detail" v-if="isToolExpanded(msg.id, idx)">
-                                    <div class="tool-input">
-                                        <div class="tool-label">输入参数</div>
-                                        <pre><code>{{ tc.input }}</code></pre>
+                    <div
+                        class="message-bubble assistant-bubble"
+                        :class="'phase-' + streamStatus"
+                        v-if="msg.role === 'assistant'"
+                    >
+                        <!-- ===== 思考阶段 ===== -->
+                        <div class="think-block" v-if="msg.status === 'streaming' && streamStatus === 'thinking'">
+                            <div class="think-header">
+                                <span class="think-dot"></span>
+                                <span>思考中</span>
+                            </div>
+                        </div>
+
+                        <!-- ===== 工具调用阶段 ===== -->
+                        <div class="tool-phase" v-if="msg._toolOutputs && msg._toolOutputs.length > 0">
+                            <div class="think-header">
+                                <span class="think-dot running"></span>
+                                <span>{{ streamStatus === 'tool_running' ? '执行中' : '已执行' }}</span>
+                                <span class="think-badge">{{ msg._toolOutputs.length }} 个工具</span>
+                            </div>
+                            <div class="tool-results">
+                                <div
+                                    class="tool-result-item"
+                                    :class="{ collapsed: to.status === 'done', running: to.status === 'running' }"
+                                    v-for="(to, i) in msg._toolOutputs"
+                                    :key="i"
+                                    @click="toggleToolResult(msg.id, i)"
+                                >
+                                    <div class="tool-result-bar">
+                                        <span class="tool-dot" :class="to.status"></span>
+                                        <span class="tool-label">{{ to.name }}</span>
+                                        <span class="tool-arrow">&#x25BC;</span>
                                     </div>
-                                    <div class="tool-output" v-if="tc.output">
-                                        <div class="tool-label">执行结果</div>
-                                        <pre><code>{{ tc.output }}</code></pre>
-                                    </div>
-                                    <div class="tool-output tool-running" v-if="tc.status === 'running' && !tc.output">
-                                        <div class="tool-label">等待结果...</div>
-                                        <div class="loading-dots"><span></span><span></span><span></span></div>
-                                    </div>
+                                    <div class="tool-result-body" style="font-size: 10px;word-wrap: break-word;" :class="{ collapsed: isToolCollapsed(msg.id, i) }" v-if="to.output">{{ to.output }}</div>
                                 </div>
                             </div>
                         </div>
 
-                        <!-- 助手回复内容（Markdown渲染） -->
-                        <div class="message-content" v-if="msg.content" v-html="renderMarkdown(msg.content)"></div>
+                        <!-- ===== 流式输出 ===== -->
+                        <div class="answer-block streaming" v-if="msg.content && msg.status === 'streaming'">
+                            <div class="think-header" v-if="streamStatus === 'answering'">
+                                <span class="think-dot active"></span>
+                                <span>回答中</span>
+                            </div>
+                            <div class="message-content" v-html="renderMarkdown(msg.content)"></div>
+                        </div>
 
-                        <!-- 思考中动画 -->
-                        <div class="thinking-indicator" v-if="msg.status === 'streaming' && !msg.content && streamStatus === 'thinking'">
-                            <div class="loading-dots large"><span></span><span></span><span></span></div>
-                            <span>正在分析...</span>
+                        <!-- ===== 最终答案 ===== -->
+                        <div class="answer-block" v-if="msg.content && msg.status === 'done'">
+                            <div class="message-content" v-html="renderMarkdown(msg.content)"></div>
+                        </div>
+
+                        <!-- ===== 错误 ===== -->
+                        <div class="answer-block error" v-if="msg.content && msg.status === 'error'">
+                            <div class="message-content" v-html="renderMarkdown(msg.content)"></div>
                         </div>
                     </div>
                 </div>
@@ -140,7 +150,6 @@
         </div>
     </div>
 
-    <!-- 本地库文件（替代 CDN，国内网络友好） -->
     <script src="/static/libs/vue.global.prod.js"></script>
     <script src="/static/libs/marked.min.js"></script>
     <script src="/static/libs/highlight.core.min.js"></script>

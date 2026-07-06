@@ -1,20 +1,28 @@
-"""
+﻿"""
 数据分析 Agent Web 后端
 FastAPI + SSE 流式接口
 """
-
 import json
 import uuid
-import asyncio
-from datetime import datetime
+import logging
+import sqlite3
+import threading
+import sys
+import os
+from datetime import datetime, timedelta
 from typing import Optional
+from pathlib import Path
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import StreamingResponse, JSONResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
+from langchain_core.messages import HumanMessage
 
 from agent import create_agent_executor
+from config import SERVER_CONFIG, DB_CONFIG
+
+logger = logging.getLogger(__name__)
 
 # ============================================================
 # 初始化
@@ -22,19 +30,248 @@ from agent import create_agent_executor
 
 app = FastAPI(title="数据分析 Agent", description="基于 LangChain 的数据分析智能助手")
 
-# CORS 配置（开发环境允许所有来源）
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
+    allow_origins=SERVER_CONFIG.cors_origins,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["*"],
 )
 
-# 复用 agent.py 中已配置的 agent_executor
 agent_executor, tools, llm = create_agent_executor()
 
-# 内存会话存储
-sessions: dict[str, dict] = {}
+
+# ============================================================
+# 数据库后端选择：MySQL > SQLite
+# ============================================================
+
+_db_lock = threading.Lock()
+_use_mysql = False
+
+# 尝试连接 MySQL
+try:
+    import pymysql
+    _test_conn = pymysql.connect(
+        host=DB_CONFIG.host, port=DB_CONFIG.port,
+        user=DB_CONFIG.user, password=DB_CONFIG.password,
+        database=DB_CONFIG.name, connect_timeout=5,
+    )
+    _test_conn.close()
+    _use_mysql = True
+    logger.info("✅ 使用 MySQL 持久化 (%s:%d/%s)", DB_CONFIG.host, DB_CONFIG.port, DB_CONFIG.name)
+except Exception as e:
+    logger.warning("⚠️  MySQL 不可用 (%s)，回退到 SQLite", e)
+
+
+def _get_mysql_conn():
+    """获取 MySQL 连接"""
+    return pymysql.connect(
+        host=DB_CONFIG.host, port=DB_CONFIG.port,
+        user=DB_CONFIG.user, password=DB_CONFIG.password,
+        database=DB_CONFIG.name, charset="utf8mb4",
+    )
+
+
+def _get_sqlite_conn():
+    """获取 SQLite 连接 (WAL 模式)"""
+    conn = sqlite3.connect(str(Path("sessions.db")), timeout=10)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    """初始化数据库表"""
+    if _use_mysql:
+        conn = _get_mysql_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS sessions (
+                        id VARCHAR(64) PRIMARY KEY,
+                        title VARCHAR(255) DEFAULT '新对话',
+                        created_at DATETIME NOT NULL,
+                        updated_at DATETIME NOT NULL,
+                        messages JSON DEFAULT NULL,
+                        INDEX idx_sessions_updated (updated_at)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """)
+            conn.commit()
+        finally:
+            conn.close()
+    else:
+        conn = _get_sqlite_conn()
+        try:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS sessions (
+                    id TEXT PRIMARY KEY,
+                    title TEXT DEFAULT '新对话',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    messages TEXT DEFAULT '[]'
+                )
+            """)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at)")
+            conn.commit()
+        finally:
+            conn.close()
+
+
+init_db()
+
+
+# ============================================================
+# 会话 CRUD
+# ============================================================
+
+def save_session(session_id: str, title: str, messages: list):
+    """保存会话到数据库"""
+    now = datetime.now().isoformat()
+    messages_json = json.dumps(messages, ensure_ascii=False)
+
+    if _use_mysql:
+        conn = _get_mysql_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO sessions (id, title, created_at, updated_at, messages) "
+                    "VALUES (%s, %s, %s, %s, %s) "
+                    "ON DUPLICATE KEY UPDATE title=VALUES(title), updated_at=VALUES(updated_at), messages=VALUES(messages)",
+                    (session_id, title, now, now, messages_json)
+                )
+            conn.commit()
+        finally:
+            conn.close()
+    else:
+        with _db_lock:
+            conn = _get_sqlite_conn()
+            try:
+                conn.execute(
+                    "INSERT OR REPLACE INTO sessions (id, title, created_at, updated_at, messages) VALUES (?, ?, ?, ?, ?)",
+                    (session_id, title, now, now, messages_json)
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+
+def load_session(session_id: str) -> Optional[dict]:
+    """加载会话"""
+    if _use_mysql:
+        conn = _get_mysql_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT id, title, created_at, messages FROM sessions WHERE id = %s",
+                    (session_id,)
+                )
+                row = cur.fetchone()
+            if row:
+                return {"id": row[0], "title": row[1], "created_at": str(row[2]), "messages": json.loads(row[3])}
+            return None
+        finally:
+            conn.close()
+    else:
+        conn = _get_sqlite_conn()
+        try:
+            row = conn.execute(
+                "SELECT id, title, created_at, messages FROM sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+            if row:
+                return {"id": row[0], "title": row[1], "created_at": row[2], "messages": json.loads(row[3])}
+            return None
+        finally:
+            conn.close()
+
+
+def list_sessions() -> list:
+    """列出所有会话"""
+    if _use_mysql:
+        conn = _get_mysql_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT id, title, created_at, messages FROM sessions ORDER BY updated_at DESC LIMIT 100"
+                )
+                rows = cur.fetchall()
+            result = []
+            for row in rows:
+                msgs = json.loads(row[3]) if row[3] else []
+                result.append({
+                    "id": row[0], "title": row[1], "created_at": str(row[2]), "message_count": len(msgs),
+                })
+            return result
+        finally:
+            conn.close()
+    else:
+        conn = _get_sqlite_conn()
+        try:
+            rows = conn.execute(
+                "SELECT id, title, created_at, messages FROM sessions ORDER BY updated_at DESC LIMIT 100"
+            ).fetchall()
+            result = []
+            for row in rows:
+                msgs = json.loads(row[3])
+                result.append({
+                    "id": row[0], "title": row[1], "created_at": row[2], "message_count": len(msgs),
+                })
+            return result
+        finally:
+            conn.close()
+
+
+def delete_session_db(session_id: str) -> bool:
+    """删除会话"""
+    if _use_mysql:
+        conn = _get_mysql_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM sessions WHERE id = %s", (session_id,))
+                affected = cur.rowcount
+            conn.commit()
+            return affected > 0
+        finally:
+            conn.close()
+    else:
+        with _db_lock:
+            conn = _get_sqlite_conn()
+            try:
+                cursor = conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+                conn.commit()
+                return cursor.rowcount > 0
+            finally:
+                conn.close()
+
+
+def cleanup_expired_sessions(days: int = 30):
+    """清理过期会话"""
+    cutoff = (datetime.now() - timedelta(days=days)).isoformat()
+    if _use_mysql:
+        conn = _get_mysql_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM sessions WHERE updated_at < %s", (cutoff,))
+                affected = cur.rowcount
+            conn.commit()
+            if affected > 0:
+                logger.info("已清理 %d 条过期会话 (> %d 天)", affected, days)
+        finally:
+            conn.close()
+    else:
+        with _db_lock:
+            conn = _get_sqlite_conn()
+            try:
+                cursor = conn.execute("DELETE FROM sessions WHERE updated_at < ?", (cutoff,))
+                conn.commit()
+                if cursor.rowcount > 0:
+                    logger.info("已清理 %d 条过期会话 (> %d 天)", cursor.rowcount, days)
+            finally:
+                conn.close()
+
+
+# 启动时清理过期会话
+cleanup_expired_sessions()
 
 
 # ============================================================
@@ -42,89 +279,90 @@ sessions: dict[str, dict] = {}
 # ============================================================
 
 def sse_event(event_type: str, data: dict) -> str:
-    """构造标准 SSE 格式事件"""
     return f"event: {event_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
 # ============================================================
-# API 端点
+# API 路由
 # ============================================================
 
 @app.post("/api/chat")
 async def chat(request: Request):
-    """发送消息，SSE 流式返回 Agent 回答"""
+    """核心聊天接口 - SSE 流式响应"""
     body = await request.json()
-    message = body.get("message", "")
+    user_message = body.get("message", "")
     session_id = body.get("session_id", "")
 
-    if not message:
-        return JSONResponse({"error": "message 字段不能为空"}, status_code=400)
-
-    # 如果没有 session_id，创建新会话
+    # 会话管理
     if not session_id:
         session_id = str(uuid.uuid4())
-        sessions[session_id] = {
+    session = load_session(session_id)
+    if not session:
+        session = {
             "id": session_id,
+            "title": user_message[:50] if user_message else "新对话",
             "created_at": datetime.now().isoformat(),
-            "messages": []
+            "messages": [],
         }
 
-    # 确保会话存在
-    if session_id not in sessions:
-        sessions[session_id] = {
-            "id": session_id,
-            "created_at": datetime.now().isoformat(),
-            "messages": []
-        }
-
-    # 添加用户消息到会话历史
-    sessions[session_id]["messages"].append({
+    # 添加用户消息
+    session["messages"].append({
         "role": "user",
-        "content": message,
-        "timestamp": datetime.now().isoformat()
+        "content": user_message,
+        "timestamp": datetime.now().isoformat(),
     })
 
-    async def event_generator():
-        # 1. 发送会话元信息
-        yield sse_event("metadata", {"session_id": session_id})
+    # 更新标题
+    if session["title"] == "新对话" and user_message:
+        session["title"] = user_message[:50]
 
+    # 先保存用户消息
+    try:
+        save_session(session_id, session["title"], session["messages"])
+    except Exception as e:
+        logger.error("保存用户消息失败: %s", e)
+
+    # ============================================================
+    # SSE 流
+    # ============================================================
+
+    async def event_generator():
         final_answer = ""
         tool_calls_log = []
 
         try:
-            # 2. 使用 astream_events 捕获 Agent 执行过程
+            yield sse_event("metadata", {"session_id": session_id, "title": session["title"]})
+            yield sse_event("thinking_start", {"message": "开始分析..."})
+
+            chat_messages = [HumanMessage(content=user_message)]
+            full_response = ""
+
             async for event in agent_executor.astream_events(
-                {"input": message},
-                version="v2"
+                {"messages": chat_messages},
+                version="v2",
             ):
-                event_type = event["event"]
-                event_name = event.get("name", "")
+                event_type = event.get("event", "")
+                event_name = event.get("name", "unknown")
                 event_data = event.get("data", {})
 
-                # --- LLM 开始推理 ---
-                if event_type == "on_chat_model_start":
-                    yield sse_event("thinking_start", {
-                        "message": "正在分析问题..."
-                    })
+                if event_type == "on_chat_model_stream":
+                    chunk = event_data.get("chunk")
+                    if chunk and hasattr(chunk, "content") and chunk.content:
+                        content = chunk.content
+                        if isinstance(content, list):
+                            content = "".join(c.get("text", "") if isinstance(c, dict) else str(c) for c in content)
+                        else:
+                            content = str(content)
+                        if content:
+                            full_response += content
+                            yield sse_event("token", {"content": content})
 
-                # --- LLM 流式输出 token ---
-                elif event_type == "on_chat_model_stream":
-                    chunk = event_data.get("chunk", {})
-                    content = getattr(chunk, "content", "")
-
-                    # 检查是否有 tool_calls（LLM 决定调用工具）
-                    tool_calls = getattr(chunk, "tool_calls", None)
-                    additional_kwargs = getattr(chunk, "additional_kwargs", {})
-                    has_tool_calls = bool(tool_calls) or bool(additional_kwargs.get("tool_calls", []))
-
-                    if content and isinstance(content, str) and not has_tool_calls:
-                        # 普通文本 token -> 推送给前端
-                        yield sse_event("token", {"content": content})
-                        final_answer += content
-                    elif has_tool_calls:
-                        # 工具调用决策
-                        tc_list = tool_calls or additional_kwargs.get("tool_calls", [])
-                        for tc in tc_list:
+                elif event_type == "on_chat_model_start":
+                    tool_calls = event_data.get("input", {}).get("messages", [])
+                    if tool_calls:
+                        last_msg = tool_calls[-1] if tool_calls else {}
+                        tool_calls_list = getattr(last_msg, "tool_calls", []) if hasattr(last_msg, "tool_calls") else []
+                        for tc in tool_calls_list:
                             if isinstance(tc, dict):
                                 func = tc.get("function", {})
                                 name = func.get("name", tc.get("name", "unknown"))
@@ -134,115 +372,87 @@ async def chat(request: Request):
                                 args = str(getattr(tc, "args", {}))
                             yield sse_event("tool_call_decision", {
                                 "name": name,
-                                "args": str(args)[:500]
+                                "args": str(args)[:500],
                             })
 
-                # --- 工具开始执行 ---
                 elif event_type == "on_tool_start":
                     tool_input = str(event_data.get("input", ""))
                     if len(tool_input) > 2000:
                         tool_input = tool_input[:2000] + "...(已截断)"
-                    # yield sse_event("tool_start", {
-                    #     "tool_name": event_name,
-                    #     "input": tool_input
-                    # })
-                    tool_calls_log.append({
-                        "name": event_name,
-                        "input": tool_input,
-                        "output": None,
-                        "status": "running"
-                    })
+                    tool_calls_log.append({"name": event_name, "input": tool_input, "output": None, "status": "running"})
+                    yield sse_event("tool_start", {"tool_name": event_name, "input": tool_input})
 
-                # --- 工具执行结束 ---
                 elif event_type == "on_tool_end":
                     tool_output = str(event_data.get("output", ""))
                     if len(tool_output) > 2000:
-                        tool_output = tool_output[:2000] + f"\n... (输出已截断，完整长度：{len(str(event_data.get('output', '')))} 字符)"
-                    # yield sse_event("tool_end", {
-                    #     "tool_name": event_name,
-                    #     "output": tool_output
-                    # })
-                    # 更新工具调用日志
+                        full_len = len(tool_output)
+                        tool_output = tool_output[:2000] + f"\n... (输出已截断, 完整长度: {full_len} 字符)"
                     for tc in tool_calls_log:
                         if tc["name"] == event_name and tc["status"] == "running":
                             tc["output"] = tool_output
                             tc["status"] = "done"
+                            yield sse_event("tool_end", {"tool_name": event_name, "output": tool_output})
                             break
 
-                # --- Agent 链结束 ---
-                elif event_type == "on_chain_end" and event_name == "AgentExecutor":
+                elif event_type == "on_chain_end" and event_name == "LangGraph":
                     output = event_data.get("output", {})
-                    if isinstance(output, dict):
-                        final_output = output.get("output", "")
-                    else:
-                        final_output = str(output)
+                    messages = output.get("messages", [])
+                    for msg in reversed(messages):
+                        if hasattr(msg, "content") and msg.content and getattr(msg, "type", "") == "ai":
+                            final_output = str(msg.content)
+                            break
                     if final_output and not final_answer:
                         yield sse_event("answer", {"content": final_output})
                         final_answer = final_output
 
         except Exception as e:
-            yield sse_event("error", {
-                "message": str(e),
-                "detail": type(e).__name__
-            })
+            logger.exception("Agent 执行异常")
+            yield sse_event("error", {"message": str(e), "detail": type(e).__name__})
 
-        # 3. 完成信号
         yield sse_event("done", {"message": "执行完毕"})
 
-        # 4. 保存助手消息到会话历史
-        sessions[session_id]["messages"].append({
+        # 使用流式累积的响应（如果有的话），否则用最终回答
+        answer = full_response or final_answer
+
+        session["messages"].append({
             "role": "assistant",
-            "content": final_answer,
+            "content": answer,
             "timestamp": datetime.now().isoformat(),
-            "tool_calls": tool_calls_log
+            "tool_calls": tool_calls_log,
         })
+
+        try:
+            save_session(session_id, session["title"], session["messages"])
+        except Exception as e:
+            logger.error("保存会话失败: %s", e)
 
     return StreamingResponse(
         event_generator(),
         media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        }
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
     )
 
 
 @app.get("/api/sessions")
 async def get_sessions():
     """获取所有会话列表"""
-    session_list = []
-    for sid, session in sessions.items():
-        first_msg = ""
-        for msg in session["messages"]:
-            if msg["role"] == "user":
-                first_msg = msg["content"][:50]
-                break
-        session_list.append({
-            "id": sid,
-            "title": first_msg or "新对话",
-            "created_at": session["created_at"],
-            "message_count": len(session["messages"])
-        })
-    # 按创建时间倒序排列
-    session_list.sort(key=lambda x: x["created_at"], reverse=True)
-    return JSONResponse(session_list)
+    return JSONResponse(list_sessions())
 
 
 @app.get("/api/sessions/{session_id}")
 async def get_session(session_id: str):
-    """获取指定会话详情"""
-    if session_id not in sessions:
-        return JSONResponse({"error": "会话不存在"}, status_code=404)
-    return JSONResponse(sessions[session_id])
+    """获取指定会话详情（含完整消息）"""
+    session = load_session(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    return JSONResponse(session)
 
 
 @app.delete("/api/sessions/{session_id}")
 async def delete_session(session_id: str):
     """删除指定会话"""
-    if session_id not in sessions:
-        return JSONResponse({"error": "会话不存在"}, status_code=404)
-    del sessions[session_id]
+    if not delete_session_db(session_id):
+        raise HTTPException(status_code=404, detail="会话不存在")
     return JSONResponse({"message": "会话已删除"})
 
 
@@ -250,13 +460,21 @@ async def delete_session(session_id: str):
 # 静态文件服务与根路由
 # ============================================================
 
-# 挂载静态文件目录
 app.mount("/static", StaticFiles(directory="static"), name="static")
+
+
+@app.get("/healthz")
+async def healthz():
+    """健康检查端点"""
+    return JSONResponse({
+        "status": "ok",
+        "storage": "mysql" if _use_mysql else "sqlite",
+        "timestamp": datetime.now().isoformat(),
+    })
 
 
 @app.get("/")
 async def index():
-    """根路由，返回前端页面"""
     with open("static/index.html", "r", encoding="utf-8") as f:
         return HTMLResponse(f.read())
 
@@ -267,4 +485,4 @@ async def index():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host=SERVER_CONFIG.host, port=SERVER_CONFIG.port)

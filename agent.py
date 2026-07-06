@@ -1,46 +1,62 @@
+﻿"""
+数据分析 Agent 核心
+LangChain create_agent + 工具注册
+"""
 import os
+import logging
 
-from langchain_core.prompts.chat import ChatPromptTemplate
-
-from tools.search_tools import code_tool, db_tool, search_tool
-from langchain_openai import ChatOpenAI
 from dotenv import load_dotenv
 
+from langchain_core.prompts.chat import ChatPromptTemplate
+from langchain_openai import ChatOpenAI
+from langchain.agents import create_agent
 
-tools = [
-    search_tool,
-    code_tool,
-    db_tool
-]
+from tools.search_tools import search_tool, code_tool, query_database
+from config import LLM_CONFIG, DB_CONFIG
 
 load_dotenv()
+logger = logging.getLogger(__name__)
+
+LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s - %(message)s"
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format=LOG_FORMAT)
+# 检查 API key
+api_key = os.getenv("DASHSCOPE_API_KEY")
+print("LLM 模型key：", api_key)
+if not api_key or api_key == "sk-your-key-here":
+    logger.warning("未配置有效的 DASHSCOPE_API_KEY，请编辑 .env 文件设置真实密钥")
+    api_key = "sk-test-placeholder"
+
 llm = ChatOpenAI(
-    api_key=os.getenv("DASHSCOPE_API_KEY"),
+    api_key=api_key,
     base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
     model="qwen3-32b",
-    temperature=0,
-    timeout=60
+    temperature=0.0,
+    timeout=120,
+    max_retries=3,
 )
-from langchain_classic.agents import AgentExecutor, create_openai_tools_agent
-tool_desc = "\n".join([f"- {t.name}: {t.description}" for t in tools])
-prompt = ChatPromptTemplate.from_messages([
-    ("system", f"你是数据分析助手，请根据用户需求，使用以下工具查询数据：{tool_desc}"),
-    ("user", "{input}"),
-    ("assistant", "{agent_scratchpad}")
-])
-agent = create_openai_tools_agent(llm, tools, prompt)
-agent_executor = AgentExecutor(agent=agent, tools=tools, verbose=True, handle_parsing_errors=True )
+
+tools = [search_tool, code_tool]
+if DB_CONFIG.password:
+    tools.append(query_database)
+    logger.info("数据库工具已加载")
+else:
+    logger.warning("数据库密码未配置，跳过数据库工具")
+
+# 创建 Agent (LangChain 1.x 新 API)
+agent = create_agent(
+    model=llm, tools=tools,
+)
 
 
 def create_agent_executor():
-    """创建并返回 agent_executor 实例，供 Web 后端复用"""
-    return agent_executor, tools, llm
+    return agent, tools, llm
 
 
-# 7. 调用执行
 if __name__ == "__main__":
-    result = agent_executor.invoke({
-        "input": "2026年诺贝尔物理奖获得者是谁？？"
-    })
-    print("=====最终回答=====")
-    print(result["output"])
+    from langchain_core.messages import HumanMessage
+    result = agent.invoke({"messages": [HumanMessage(content="用 Python 计算 1+2+3+...+100 的结果")]})
+    messages = result.get("messages", [])
+    for msg in messages:
+        if hasattr(msg, "content") and msg.content and getattr(msg, "type", "") == "ai":
+            print("=====最终回答=====")
+            print(msg.content)
